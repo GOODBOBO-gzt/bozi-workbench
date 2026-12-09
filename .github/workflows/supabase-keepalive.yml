@@ -1,0 +1,30 @@
+name: Supabase 保活
+
+# Supabase 免费项目 7 天低数据库活动会自动暂停，导致商单云同步失效。
+# 每天查询一次 sync_data 产生数据库活动，防止项目被暂停。
+# 凭证存于 GitHub Secrets（SUPABASE_URL / SUPABASE_KEY），不明文写入代码。
+
+on:
+  schedule:
+    # 每天 03:00 UTC = 北京时间 11:00，避开基金更新的夜间时段
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 查询 sync_data 产生数据库活动
+        run: |
+          RESP=$(curl -sS -w "\n%{http_code}" \
+            -H "apikey: ${{ secrets.SUPABASE_KEY }}" \
+            -H "Authorization: Bearer ${{ secrets.SUPABASE_KEY }}" \
+            "${{ secrets.SUPABASE_URL }}/rest/v1/sync_data?select=id&limit=1")
+          BODY=$(echo "$RESP" | head -n -1)
+          CODE=$(echo "$RESP" | tail -n 1)
+          echo "HTTP $CODE"
+          echo "$BODY"
+          if [ "$CODE" != "200" ]; then
+            echo "::error::保活查询失败，HTTP $CODE；Supabase 项目可能已暂停，需手动 Resume"
+            exit 1
+          fi
