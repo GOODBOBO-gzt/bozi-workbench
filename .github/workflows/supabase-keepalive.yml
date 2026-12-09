@@ -1,7 +1,10 @@
-name: Supabase 保活
+name: Supabase 保活与数据快照
 
-# Supabase 免费项目 7 天低数据库活动会自动暂停，导致商单云同步失效。
-# 每天查询一次 sync_data 产生数据库活动，防止项目被暂停。
+# 双职责：
+# 1) 保活：Supabase 免费项目 7 天低数据库活动会自动暂停，导致商单云同步全部失效。
+#    每天查询一次 sync_data 产生活动，防止被暂停。
+# 2) 快照：把当日 sync_data 全量导出为 artifact（保留 90 天，需登录仓库才能下载，不公开）。
+#    一旦发生误覆盖，可下载对应日期快照回滚，不必再去解析浏览器本地数据库。
 # 凭证存于 GitHub Secrets（SUPABASE_URL / SUPABASE_KEY），不明文写入代码。
 
 on:
@@ -14,17 +17,44 @@ jobs:
   keepalive:
     runs-on: ubuntu-latest
     steps:
-      - name: 查询 sync_data 产生数据库活动
+      - name: 拉取数据并生成快照
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
-          RESP=$(curl -sS -w "\n%{http_code}" \
-            -H "apikey: ${{ secrets.SUPABASE_KEY }}" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_KEY }}" \
-            "${{ secrets.SUPABASE_URL }}/rest/v1/sync_data?select=id&limit=1")
-          BODY=$(echo "$RESP" | head -n -1)
-          CODE=$(echo "$RESP" | tail -n 1)
+          mkdir -p snapshot
+          export STAMP=$(date -u +%Y%m%d)
+          CODE=$(curl -sS -o "snapshot/sync-$STAMP.json" -w "%{http_code}" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY" \
+            "$SUPABASE_URL/rest/v1/sync_data?id=eq.1&select=*")
           echo "HTTP $CODE"
-          echo "$BODY"
           if [ "$CODE" != "200" ]; then
             echo "::error::保活查询失败，HTTP $CODE；Supabase 项目可能已暂停，需手动 Resume"
             exit 1
           fi
+          python3 <<'PY'
+          import json, os
+          stamp = os.environ['STAMP']
+          path = 'snapshot/sync-%s.json' % stamp
+          rows = json.load(open(path, encoding='utf-8'))
+          row = rows[0] if rows else {}
+          orders = row.get('orders') or []
+          todos = row.get('todos') or []
+          schedules = row.get('schedules') or []
+          dates = [o.get('date', '') for o in orders if isinstance(o, dict)]
+          print('快照 %s：商单 %d 条（%s ~ %s）/ 待办 %d / 行程 %d' % (
+              stamp, len(orders), min(dates) if dates else '-', max(dates) if dates else '-',
+              len(todos), len(schedules)))
+          if not orders:
+              print('::error::云端商单为空，可能被误覆盖，请检查')
+          PY
+
+      - name: 上传快照（保留 90 天）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sync-snapshot-${{ github.run_id }}
+          path: snapshot/
+          retention-days: 90
+          if-no-files-found: warn
