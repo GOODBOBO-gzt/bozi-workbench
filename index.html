@@ -1601,6 +1601,21 @@ if (SUPABASE_URL === 'https://wtyaynqpdssuouik.supabase.co') {
 var SUPABASE_KEY = wbGet('sb_key', '') || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind0eWF5bnFwZHNzYWhrc3VvdmlrIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4NTI2Mzc4NiwiZXhwIjoyMTAwODM5Nzg2fQ.KVczhtGJ8lIj7_YsqoSW3I85TgUcre5mwBXtsLeIvZ4';
 var syncTimer = null;
 var isConnected = false;
+// ---- 防覆盖保护（2026-12-09）----
+// CLOUD_READY: 本机是否已完成过一次与云端的对齐。未对齐就推送 = 用过期数据整表覆盖云端，
+//   会让其他设备（如 PC）此前的更新被静默回退。所以未对齐时宁可只存本机，不写云端。
+// CLOUD_DIRTY: 有改动因未对齐/冲突而未能上报云端。
+// cloudAt: 已知的云端版本时间戳，推送时作为前置条件（乐观锁），云端变了就拒绝写入。
+var CLOUD_READY = false;
+var CLOUD_DIRTY = false;
+var cloudAt = 0;
+
+// 推送失败或冲突时留一份本机快照，万一被别的设备覆盖，可从「同步面板 → 从本机快照恢复」取回。
+function saveLocalSnapshot() {
+  try {
+    wbSet('wb_local_snapshot', { at: Date.now(), orders: orders, todos: todos, schedules: schedules });
+  } catch (e) {}
+}
 // 云端同步总开关：Supabase 免费版会因 7 天低活动自动暂停项目，导致"云端同步失败"。
 // 2026-12-09 项目已恢复并接入每日保活（.github/workflows/supabase-keepalive.yml），
 // 每天定时查询 sync_data 产生数据库活动，防止再次暂停。凭证见 SUPABASE_URL / SUPABASE_KEY。
@@ -1626,7 +1641,7 @@ function autoSyncToCloud() {
   syncTimer = setTimeout(function() { pushToCloud(); }, 2000);
 }
 
-function pushToCloud(callback) {
+function pushToCloud(callback, forceOverwrite) {
   if (!SUPABASE_URL || !SUPABASE_KEY) return;
   // 防护：如果本地数据全为空，不推送到云端（防止覆盖云端有效数据）
   if (todos.length === 0 && orders.length === 0 && schedules.length === 0) {
@@ -1634,44 +1649,65 @@ function pushToCloud(callback) {
     if (callback) callback(false, '本地数据为空，已跳过推送');
     return;
   }
+  // 写锁：未与云端对齐前禁止推送，否则本机会用过期数据整表覆盖云端，抹掉其他设备的更新
+  if (!UPLOAD_MODE && !forceOverwrite && !CLOUD_READY) {
+    CLOUD_DIRTY = true;
+    saveLocalSnapshot();
+    updateSyncDotClass('yellow');
+    toast('尚未与云端对齐，改动已存在本机，连上后自动同步', 'info');
+    if (callback) callback(false, 'not-ready');
+    return;
+  }
   updateSyncDotClass('yellow');
-  var data = { id: 1, todos: todos, orders: orders, schedules: schedules, updated_at: Date.now() };
-  var url = SUPABASE_URL.replace(/\/$/, '') + '/rest/v1/sync_data';
+  var now = Date.now();
+  var payload = { todos: todos, orders: orders, schedules: schedules, updated_at: now };
+  // 乐观锁：只有云端仍停在我已知的版本（cloudAt）时才允许写入
+  var useConditional = !UPLOAD_MODE && !forceOverwrite && cloudAt > 0;
+  var url = SUPABASE_URL.replace(/\/$/, '') + '/rest/v1/sync_data' + (useConditional ? '?id=eq.1&updated_at=eq.' + cloudAt : '');
   fetch(url, {
-    method: 'POST',
+    method: useConditional ? 'PATCH' : 'POST',
     headers: {
       'apikey': SUPABASE_KEY,
       'Authorization': 'Bearer ' + SUPABASE_KEY,
       'Content-Type': 'application/json',
       'Prefer': 'resolution=merge-duplicates,return=representation'
     },
-    body: JSON.stringify(data)
+    body: JSON.stringify(useConditional ? payload : { id: 1, todos: todos, orders: orders, schedules: schedules, updated_at: now })
   })
     .then(function(r) {
       if (!r.ok) {
-        return r.json().then(function(err) {
-          throw new Error((err && err.message) || ('HTTP ' + r.status + ' ' + r.statusText));
+        return r.text().then(function(body) {
+          var detail = '';
+          try { var parsed = JSON.parse(body); detail = parsed.message || parsed.hint || ''; } catch (_) {}
+          throw new Error(detail || ('HTTP ' + r.status + ' ' + r.statusText));
         });
       }
-      return r.json();
+      return r.text();
     })
-    .then(function(res) {
-      if (res && Array.isArray(res) && res.length > 0) {
-        isConnected = true;
-        updateSyncDotClass('green');
-        if (callback) callback(true);
-      } else if (res && Array.isArray(res) && res.length === 0) {
-        // 空数组表示表存在但没数据，这也算成功
-        isConnected = true;
-        updateSyncDotClass('green');
-        if (callback) callback(true);
-      } else {
-        isConnected = false;
-        updateSyncDotClass('red');
-        if (callback) callback(false, (res && res.message) || '未知错误');
+    .then(function(txt) {
+      var res = null;
+      try { res = txt ? JSON.parse(txt) : null; } catch (e) { res = null; }
+      // 条件更新返回 0 行 = 云端已被别的设备改过，拒绝覆盖（这是防止双端互相抹除的关键）
+      if (useConditional && Array.isArray(res) && res.length === 0) {
+        CLOUD_READY = false;
+        CLOUD_DIRTY = true;
+        saveLocalSnapshot();
+        updateSyncDotClass('yellow');
+        toast('云端已被其他设备更新，本次未覆盖。请刷新同步后再修改', 'error');
+        if (callback) callback(false, 'conflict');
+        return;
       }
+      cloudAt = (Array.isArray(res) && res[0] && res[0].updated_at) ? res[0].updated_at : now;
+      CLOUD_READY = true;
+      CLOUD_DIRTY = false;
+      wbSet('sb_lastSync', cloudAt);
+      isConnected = true;
+      updateSyncDotClass('green');
+      if (callback) callback(true);
     })
     .catch(function(e) {
+      saveLocalSnapshot();
+      CLOUD_DIRTY = true;
       isConnected = false;
       updateSyncDotClass('red');
       if (callback) callback(false, e.message);
@@ -1700,20 +1736,31 @@ function pullFromCloud(callback, force) {
         var hasLocalData = todos.length > 0 || orders.length > 0 || schedules.length > 0;
         // force=true 时强制拉取；否则本地为空或云端更新才拉取
         var shouldPull = force || !hasLocalData || cloudUpdated > localUpdated;
+        // 自动同步不做危险动作：本机有未上报的改动时不清空本地，交给用户在同步面板显式选择
+        if (shouldPull && CLOUD_DIRTY && hasLocalData && !force) {
+          CLOUD_READY = true;
+          isConnected = true;
+          updateSyncDotClass('yellow');
+          if (callback) callback(false, 'dirty');
+          return;
+        }
         if (shouldPull) {
           todos = cloud.todos || []; orders = normalizeOrderData(cloud.orders || []); schedules = cloud.schedules || [];
           wbSet('todos', todos); wbSet('orders', orders); wbSet('schedules', schedules);
           wbSet('sb_lastSync', cloudUpdated);
+          CLOUD_READY = true; CLOUD_DIRTY = false; cloudAt = cloudUpdated;
           renderTodos(); renderOrders(); renderSchedule();
         } else {
-          // 本地更新，推送到云
-          pushToCloud();
+          // 云端无新版本：仅当本机确有未上报改动时才推送，避免无谓覆盖
+          CLOUD_READY = true; cloudAt = cloudUpdated;
+          if (CLOUD_DIRTY) pushToCloud();
         }
         isConnected = true;
         updateSyncDotClass('green');
         if (callback) callback(true, shouldPull ? 'pulled' : 'pushed');
       } else {
         // 无数据时不自动上传当前页面内容，避免示例数据或空数据覆盖云端。
+        CLOUD_READY = true; cloudAt = 0;
         isConnected = true;
         updateSyncDotClass('green');
         if (callback) callback(true, 'empty');
@@ -1751,6 +1798,8 @@ document.getElementById('syncToggle').addEventListener('click', function() {
         '<button class="btn btn-ghost" onclick="copySupabaseSQL()" style="margin-top:8px"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" style="width:14px;height:14px;margin-right:4px"><path stroke-linecap="round" stroke-linejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/></svg>复制建表 SQL</button>'+
         '<button class="btn btn-ghost" onclick="copyRecoveryLink()" style="margin-top:8px"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" style="width:14px;height:14px;margin-right:4px"><path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"/></svg>生成恢复链接</button>'+
         '<button class="btn btn-ghost" onclick="forceRestoreFromCloud()" style="margin-top:8px;border-color:var(--danger);color:var(--danger)"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" style="width:14px;height:14px;margin-right:4px"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>从云端强制恢复数据</button>'+
+        '<button class="btn btn-ghost" onclick="forceUploadToCloud()" style="margin-top:8px"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" style="width:14px;height:14px;margin-right:4px"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"/></svg>用本机数据覆盖云端</button>'+
+        '<button class="btn btn-ghost" onclick="restoreLocalSnapshot()" style="margin-top:8px"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" style="width:14px;height:14px;margin-right:4px"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>恢复本机快照</button>'+
         '<p class="sync-hint">设置步骤：<a href="https://supabase.com/dashboard/sign-in" target="_blank">注册 Supabase</a> → 创建项目 → SQL Editor 执行建表语句 → Settings/API 获取 Project URL 和 service_role key。<br>建表 SQL 已复制到剪贴板，在 Supabase SQL Editor 中粘贴执行即可。</p>'+
       '</div>'+
       '<div class="sync-divider">手动备份</div>'+
@@ -1838,6 +1887,8 @@ function copySupabaseSQL() {
 
 function forceRestoreFromCloud() {
   if (!SUPABASE_URL || !SUPABASE_KEY) { toast('未配置云端同步', 'error'); return; }
+  if (CLOUD_DIRTY && !confirm('本机有尚未同步到云端的改动，从云端恢复会用云端数据覆盖本机。确定继续？')) return;
+  CLOUD_DIRTY = false;
   toast('正在从云端恢复...', 'info');
   pullFromCloud(function(ok, action) {
     if (ok && action === 'pulled') {
@@ -1849,6 +1900,41 @@ function forceRestoreFromCloud() {
       toast('恢复失败：' + action, 'error');
     }
   }, true);  // force=true
+}
+
+// 显式把本机数据整表覆盖到云端：用于「本机改动推不上去」或「本机数据确实比云端新」的场景。
+// 这是唯一允许绕过写锁与乐观锁的入口，必须由用户明确确认。
+function forceUploadToCloud() {
+  if (!SUPABASE_URL || !SUPABASE_KEY) { toast('未配置云端同步', 'error'); return; }
+  if (!confirm('将用本机数据覆盖云端（本机：商单 ' + orders.length + ' 条 / 待办 ' + todos.length + ' 条 / 行程 ' + schedules.length + ' 条）。\n\n其他设备尚未同步的改动会被覆盖，确定继续？')) return;
+  toast('正在上传本机数据...', 'info');
+  pushToCloud(function(ok, msg) {
+    if (ok) {
+      closeModal();
+      toast('已用本机数据覆盖云端，其他设备刷新即可同步', 'success');
+    } else if (msg !== 'conflict') {
+      toast('上传失败：' + (msg || '请检查网络后重试'), 'error');
+    }
+  }, true);  // forceOverwrite = true
+}
+
+// 从本机快照恢复：每次推送失败/冲突时自动留底，防止被其他设备覆盖后无处找回。
+function restoreLocalSnapshot() {
+  var snap = wbGet('wb_local_snapshot', null);
+  if (!snap || !snap.orders) { toast('没有可用的本机快照', 'error'); return; }
+  var t = new Date(snap.at).toLocaleString('zh-CN', { hour12: false });
+  if (!confirm('本机快照时间：' + t + '\n商单 ' + (snap.orders || []).length + ' 条 / 待办 ' + (snap.todos || []).length + ' 条 / 行程 ' + (snap.schedules || []).length + ' 条\n\n用该快照覆盖当前数据并上传云端？')) return;
+  todos = snap.todos || [];
+  orders = normalizeOrderData(snap.orders || []);
+  schedules = snap.schedules || [];
+  wbSet('todos', todos); wbSet('orders', orders); wbSet('schedules', schedules);
+  CLOUD_DIRTY = true;
+  renderTodos(); renderOrders(); renderSchedule();
+  toast('已恢复本机快照，正在上传云端...', 'info');
+  pushToCloud(function(ok, msg) {
+    if (ok) { closeModal(); toast('快照已恢复到本机并同步云端', 'success'); }
+    else if (msg !== 'conflict') { toast('快照已恢复到本机，但上传失败：' + (msg || ''), 'error'); }
+  }, true);
 }
 
 function copyRecoveryLink() {
@@ -3007,8 +3093,8 @@ function pullFromCloudSilently() {
       if (res && Array.isArray(res) && res.length > 0) {
         var cloudUpdated = res[0].updated_at || 0;
         var localUpdated = wbGet('sb_lastSync', 0);
-        // 本地数据为空时强制拉取，或者云端有更新才拉取
-        if (!hasLocalData || cloudUpdated > localUpdated) {
+        // 本地为空、云端有更新、或本机尚未完成对齐时拉取（后者用于解除写锁）
+        if (!hasLocalData || cloudUpdated > localUpdated || !CLOUD_READY) {
           pullFromCloud(function(ok, action) {
             if (ok && action === 'pulled') {
               updateSyncDotClass('green');
