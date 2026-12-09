@@ -1599,9 +1599,10 @@ if (SUPABASE_URL === 'https://wtyaynqpdssuouik.supabase.co') {
 var SUPABASE_KEY = wbGet('sb_key', '') || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind0eWF5bnFwZHNzYWhrc3VvdmlrIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4NTI2Mzc4NiwiZXhwIjoyMTAwODM5Nzg2fQ.KVczhtGJ8lIj7_YsqoSW3I85TgUcre5mwBXtsLeIvZ4';
 var syncTimer = null;
 var isConnected = false;
-// 云端同步总开关：Supabase 免费版会反复暂停/删除，导致"云端同步失败"反复出现、要重设。
-// 现默认关闭，改用本地模式（数据仅存本机）。如需恢复跨设备同步，把此处改 true 并接入可用后端（如 GitHub）。
-var CLOUD_SYNC_ENABLED = false;
+// 云端同步总开关：Supabase 免费版会因 7 天低活动自动暂停项目，导致"云端同步失败"。
+// 2026-12-09 项目已恢复并接入每日保活（.github/workflows/supabase-keepalive.yml），
+// 每天定时查询 sync_data 产生数据库活动，防止再次暂停。凭证见 SUPABASE_URL / SUPABASE_KEY。
+var CLOUD_SYNC_ENABLED = true;
 
 function getSyncStatus() {
   if (!CLOUD_SYNC_ENABLED) return 'gray';
@@ -1734,7 +1735,7 @@ document.getElementById('syncToggle').addEventListener('click', function() {
   if (isConnected) {
     statusBar = '<div class="sync-status-bar connected">云同步已连接 · 数据自动同步中</div>';
   } else if (SUPABASE_URL && SUPABASE_KEY) {
-    statusBar = '<div class="sync-status-bar disconnected">本地模式 · 云端同步已关闭（数据仅存本机）</div>';
+    statusBar = '<div class="sync-status-bar disconnected">正在连接云端… 若持续失败请点下方「连接云端」</div>';
   }
   showModal(
     '<div class="modal sync-panel">'+
